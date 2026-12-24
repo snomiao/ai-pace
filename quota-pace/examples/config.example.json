@@ -1,0 +1,63 @@
+{
+  "band_pct": 10.0,
+  "clear_band_pct": 2.0,
+  "warmup_hours": 6.0,
+  "default_window_hours": 168.0,
+  "default_stale_after_hours": 1.0,
+  "repeat_interval_secs": 21600,
+  "min_consecutive_runs": 1,
+  "http_timeout_secs": 30,
+  "state_path": "~/.local/state/quota-pace/state.json",
+  "timezone_offset_minutes": 0,
+  "pool_names": {
+    "claude": "Claude Subscription",
+    "claude_api": "Claude API Credits",
+    "codex": "Codex",
+    "gemini": "Gemini"
+  },
+  "sources": [
+    {
+      "type": "claude_oauth",
+      "id": "primary",
+      "label": "Claude (primary@example.com)",
+      "pool": "claude",
+      "credentials_path": "~/.claude/.credentials.json"
+    },
+    {
+      "type": "claude_api_credits",
+      "id": "api-primary",
+      "label": "Claude API primary",
+      "pool": "claude_api",
+      "org_id_env": "CLAUDE_CONSOLE_ORG_ID",
+      "session_key_file": "~/.config/quota-pace/claude-primary.sessionKey",
+      "persist_rotated_cookie": true,
+      "stale_after_hours": 13.0
+    },
+    {
+      "type": "codex_api",
+      "id": "primary",
+      "label": "Codex (primary@example.com)",
+      "pool": "codex",
+      "codex_home": "~/.codex"
+    },
+    {
+      "type": "codex_sessions",
+      "id": "offline-fallback",
+      "label": "Codex Offline (secondary@example.com)",
+      "pool": "codex",
+      "codex_home": "~/.codex-secondary",
+      "scan_days": 8,
+      "stale_after_hours": 6.0
+    },
+    {
+      "type": "cli_tsv",
+      "id": "gemini-primary",
+      "label": "Gemini (primary@example.com)",
+      "pool": "gemini",
+      "command": ["agy", "usage"],
+      "model_prefix": "Gemini",
+      "limit_kind": "Weekly Limit Remaining",
+      "is_remaining": true
+    }
+  ]
+}
