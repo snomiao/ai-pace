@@ -1,0 +1,481 @@
+diff --git a/rs/Cargo.toml b/rs/Cargo.toml
+index 5f68763..c846ecf 100644
+--- a/rs/Cargo.toml
++++ b/rs/Cargo.toml
+@@ -122,6 +122,8 @@ tempfile = "3"
+ 
+ # Windows-specific
+ [target.'cfg(windows)'.dependencies]
++libloading = "0.8.9"
++tempfile = "3"
+ # Used by `is_process_alive` (OpenProcess + GetExitCodeProcess vs STILL_ACTIVE)
+ # so the stale-cleanup path correctly evicts dead pids on Windows. Without
+ # this, the Unix fallback hard-coded `true` and three tests asserting against
+@@ -133,6 +135,10 @@ windows-sys = { version = "0.59", features = [
+   "Win32_System_JobObjects",
+   "Win32_System_Console",
+   "Win32_Security",
++  "Win32_Security_Authorization",
++  "Win32_Storage_FileSystem",
++  "Win32_System_LibraryLoader",
++  "Win32_System_SystemServices",
+   # serve::host_stats: GlobalMemoryStatusEx/MEMORYSTATUSEX (host memory) and
+   # GetTickCount64 (host uptime) for GET /api/host.
+   "Win32_System_SystemInformation",
+diff --git a/rs/src/command_mod.rs b/rs/src/command_mod.rs
+index 513b1ef..df0193f 100644
+--- a/rs/src/command_mod.rs
++++ b/rs/src/command_mod.rs
+@@ -14,14 +14,16 @@ use std::{
+ };
+ 
+ const HELP: &str = "ay mod add NAME FILE
++ay mod add OWNER/REPO      build a trusted GitHub module with Git and Cargo
++ay mod update OWNER/REPO   rebuild from the repository's default branch
+ ay mod ls
+ ay mod run NAME [ARGS...]   or   ay NAME [ARGS...]
+ ay mod update NAME FILE
+ ay mod rollback NAME
+ ay mod rm NAME
+ 
+-Only register trusted native libraries. They run with your permissions.
+-Use a macOS or dynamically linked Linux runner and a matching library exporting ay_mod_main_v1.";
++Only register trusted repositories and native libraries. Builds and modules run with your permissions.
++Use a Windows, macOS or dynamically linked Linux runner and a matching library exporting ay_mod_main_v1.";
+ 
+ // Old runners forward unfamiliar flags to an agent. An explicitly unsupported
+ // CLI plus a literal -- makes them reject this request before any launch,
+@@ -67,6 +69,10 @@ fn reserved(name: &str) -> bool {
+ fn store() -> Result<PathBuf> {
+     let root = if let Some(dir) = own_env::own_var("AGENT_YES_HOME") {
+         PathBuf::from(dir)
++    } else if cfg!(windows) {
++        PathBuf::from(own_env::own_var("USERPROFILE").context("set USERPROFILE")?)
++            .join(".agent-yes")
++            .join("native")
+     } else {
+         PathBuf::from(own_env::own_var("HOME").context("set HOME to an absolute directory")?)
+             .join(".agent-yes")
+@@ -155,30 +161,41 @@ pub fn dispatch(role: &Role) -> Result<Option<i32>> {
+         println!("{HELP}");
+         return Ok(Some(0));
+     }
+-    #[cfg(unix)]
++    #[cfg(any(unix, windows))]
+     {
+-        ensure!(cfg!(target_os = "macos") || cfg!(all(target_os = "linux", not(target_feature = "crt-static"))),
+-            "native commands need macOS or a dynamically linked Linux runner (static musl builds cannot load libraries)");
+-        unix::run(&args, worker).map(Some)
++        ensure!(cfg!(windows) || cfg!(target_os = "macos") || cfg!(all(target_os = "linux", not(target_feature = "crt-static"))),
++            "native commands need Windows, macOS or a dynamically linked Linux runner (static musl builds cannot load libraries)");
++        native::run(&args, worker).map(Some)
+     }
+-    #[cfg(not(unix))]
+-    bail!("native commands need macOS or a dynamically linked Linux runner")
++    #[cfg(not(any(unix, windows)))]
++    bail!("native commands need Windows, macOS or a dynamically linked Linux runner")
+ }
+ 
+-#[cfg(unix)]
+-mod unix {
++#[cfg(windows)]
++mod windows;
++
++#[cfg(any(unix, windows))]
++mod repository;
++
++#[cfg(any(unix, windows))]
++mod native {
++    #[cfg(windows)]
++    use super::windows::{directory, open};
+     use super::*;
+     use serde::{Deserialize, Serialize};
+     use std::{
+         ffi::{c_char, c_int, CString},
+-        fs::{self, DirBuilder, File, OpenOptions},
++        fs::{self, OpenOptions},
+         io::{self, Write},
++        process::Command,
++    };
++    #[cfg(unix)]
++    use std::{
++        fs::DirBuilder,
+         os::unix::{
+-            ffi::OsStrExt,
+             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+             process::CommandExt,
+         },
+-        process::Command,
+     };
+     use tempfile::NamedTempFile;
+     use uuid::Uuid;
+@@ -189,11 +206,13 @@ mod unix {
+         previous: Option<String>,
+     }
+ 
++    #[cfg(unix)]
+     fn private(meta: &fs::Metadata) -> bool {
+         // SAFETY: geteuid takes no arguments and has no preconditions.
+         meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+     }
+ 
++    #[cfg(unix)]
+     fn directory(dir: &Path, create: bool) -> Result<bool> {
+         for d in [dir.parent().unwrap(), dir] {
+             if create {
+@@ -210,7 +229,8 @@ mod unix {
+         Ok(true)
+     }
+ 
+-    fn open(path: &Path, lock: bool) -> Result<File> {
++    #[cfg(unix)]
++    fn open(path: &Path, lock: bool) -> Result<fs::File> {
+         let file = OpenOptions::new()
+             .read(true)
+             .write(lock)
+@@ -244,9 +264,11 @@ mod unix {
+     }
+ 
+     fn snapshot(dir: &Path, source: &OsStr) -> Result<String> {
+-        let mut input = OpenOptions::new()
+-            .read(true)
+-            .custom_flags(libc::O_NONBLOCK)
++        let mut options = OpenOptions::new();
++        options.read(true);
++        #[cfg(unix)]
++        options.custom_flags(libc::O_NONBLOCK);
++        let mut input = options
+             .open(source)
+             .context("cannot open local library file")?;
+         ensure!(
+@@ -350,6 +372,26 @@ mod unix {
+             bail!("{HELP}")
+         };
+         let op = op.to_str().unwrap_or_default();
++        if !worker && matches!(op, "add" | "update") && rest.is_empty() {
++            if let Some(repo) = raw.to_str().filter(|s| s.contains('/')) {
++                let name = repository::command(repo)?;
++                ensure!(
++                    !reserved(name),
++                    "'{name}' is reserved by ay or a configured agent"
++                );
++                ensure!(directory(&dir, op == "add")?, "unknown command '{name}'");
++                let exists = entry(&dir, name).try_exists()?;
++                ensure!(
++                    op != "add" || !exists,
++                    "'{name}' already registered, use ay mod update {repo}"
++                );
++                ensure!(op != "update" || exists, "unknown command '{name}'");
++                let build = tempfile::tempdir_in(&dir)?;
++                let file = repository::build(repo, name, build.path())?;
++                change(&dir, op, name, Some(&file))?;
++                return Ok(0);
++            }
++        }
+         let name = raw
+             .to_str()
+             .filter(|s| valid(s))
+@@ -369,11 +411,20 @@ mod unix {
+             ("run", _) => {
+                 // Replace only this CLI invocation. A long-running command
+                 // keeps the PID, terminal and signal target of the caller.
+-                let error = own_env::own_env(&mut Command::new(env::current_exe()?))
+-                    .args([WORKER, "--"])
+-                    .args(args)
+-                    .exec();
+-                Err(error).context("cannot start the native command worker")
++                let mut child = Command::new(env::current_exe()?);
++                own_env::own_env(&mut child).args([WORKER, "--"]).args(args);
++                #[cfg(unix)]
++                {
++                    Err(child.exec()).context("cannot start the native command worker")
++                }
++                #[cfg(windows)]
++                {
++                    Ok(child
++                        .status()
++                        .context("cannot start the native command worker")?
++                        .code()
++                        .unwrap_or(1))
++                }
+             }
+             ("add" | "update", [_]) | ("rollback" | "rm", []) => {
+                 change(&dir, op, name, rest.first())?;
+@@ -386,10 +437,11 @@ mod unix {
+     type Main = unsafe extern "C" fn(c_int, *const *const c_char) -> c_int;
+ 
+     fn invoke(path: &Path, args: &[OsString]) -> Result<i32> {
+-        open(path, false).context("missing or unsafe snapshot, use ay mod update or rollback")?;
++        let _snapshot = open(path, false)
++            .context("missing or unsafe snapshot, use ay mod update or rollback")?;
+         let strings = args
+             .iter()
+-            .map(|s| CString::new(s.as_bytes()))
++            .map(|s| CString::new(s.as_encoded_bytes()))
+             .collect::<Result<Vec<_>, _>>()?;
+         let mut argv: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+         argv.push(std::ptr::null());
+@@ -397,6 +449,18 @@ mod unix {
+         // dependencies, the exact C signature and termination. Both the library and
+         // the borrowed strings outlive the call. A worker makes only one such call.
+         unsafe {
++            #[cfg(windows)]
++            let lib = {
++                use windows_sys::Win32::System::LibraryLoader::{
++                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
++                };
++                libloading::os::windows::Library::load_with_flags(
++                    path,
++                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
++                )
++                .context("cannot load snapshot, check library architecture and dependencies")?
++            };
++            #[cfg(unix)]
+             let lib = libloading::Library::new(path)
+                 .context("cannot load snapshot, check library architecture and dependencies")?;
+             let entry = lib
+diff --git a/rs/src/command_mod/repository.rs b/rs/src/command_mod/repository.rs
+new file mode 100644
+index 0000000..71da4bb
+--- /dev/null
++++ b/rs/src/command_mod/repository.rs
+@@ -0,0 +1,107 @@
++//! Explicit opt-in to compiling a trusted GitHub repository. Name resolution
++//! and registration use the same checks and locking as a local library.
++use super::*;
++use serde::Deserialize;
++use std::{fs, process::Command};
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Module {
++    schema: u32,
++    name: String,
++}
++
++pub(super) fn command(repo: &str) -> Result<&str> {
++    let (owner, name) = repo.split_once('/').context("expected OWNER/REPO")?;
++    ensure!(
++        (1..=39).contains(&owner.len())
++            && !owner.starts_with('-')
++            && !owner.ends_with('-')
++            && owner
++                .bytes()
++                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
++            && valid(name),
++        "expected a GitHub OWNER/REPO with a lowercase ay command name"
++    );
++    Ok(name)
++}
++
++pub(super) fn build(repo: &str, name: &str, dir: &Path) -> Result<OsString> {
++    let checkout = dir.join("source");
++    eprintln!("Building trusted GitHub module {repo}. Build scripts run with your permissions.");
++    let status = Command::new("git")
++        .current_dir(dir)
++        .args(["clone", "--depth=1", "--no-tags", "--quiet", "--"])
++        .arg(format!("https://github.com/{repo}.git"))
++        .arg(&checkout)
++        .status()
++        .context("cannot run Git")?;
++    ensure!(status.success(), "cannot download {repo}");
++    let manifest = checkout.join("ay-module.json");
++    let meta = fs::symlink_metadata(&manifest).context("missing ay-module.json")?;
++    ensure!(
++        meta.is_file() && meta.len() <= 4096,
++        "invalid module manifest"
++    );
++    let entry: Module =
++        serde_json::from_slice(&fs::read(manifest)?).context("invalid ay-module.json")?;
++    ensure!(
++        entry.schema == 1 && entry.name == name,
++        "ay-module.json must declare schema 1 and name '{name}'"
++    );
++    let package = checkout.join("modules").join(name);
++    ensure!(
++        package.join("Cargo.toml").is_file() && package.join("Cargo.lock").is_file(),
++        "expected a locked Cargo project under modules/{name}"
++    );
++    let target = dir.join("build");
++    let status = Command::new("cargo")
++        .current_dir(&package)
++        .args([
++            "build",
++            "--release",
++            "--locked",
++            "--lib",
++            "--quiet",
++            "--target-dir",
++        ])
++        .arg(&target)
++        .status()
++        .context("cannot run Cargo")?;
++    ensure!(status.success(), "cannot build {repo}");
++    let library = target.join("release").join(format!(
++        "{}{}{}",
++        env::consts::DLL_PREFIX,
++        name.replace('-', "_"),
++        env::consts::DLL_SUFFIX
++    ));
++    ensure!(
++        fs::symlink_metadata(&library).is_ok_and(|m| m.is_file()),
++        "module must produce a native cdylib for '{name}'"
++    );
++    Ok(library.into_os_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn repository_names_are_not_urls_or_paths() {
++        assert_eq!(command("Example-1/my-mod").unwrap(), "my-mod");
++        for invalid in [
++            "/app",
++            "a/",
++            "a//app",
++            "a/../app",
++            "../app",
++            "a/Mod",
++            "https://example.org/a",
++            "a/b.git",
++            "-o/x",
++            "a/a;b",
++            "a/a\\b",
++        ] {
++            assert!(command(invalid).is_err(), "{invalid}");
++        }
++    }
++}
+diff --git a/rs/src/command_mod/windows.rs b/rs/src/command_mod/windows.rs
+new file mode 100644
+index 0000000..4c7f831
+--- /dev/null
++++ b/rs/src/command_mod/windows.rs
+@@ -0,0 +1,126 @@
++//! Windows snapshots must be regular, owner-only files in a private store.
++use anyhow::{ensure, Result};
++use std::{
++    fs::{self, File, OpenOptions},
++    io,
++    mem::size_of_val,
++    os::windows::{
++        fs::{MetadataExt, OpenOptionsExt},
++        io::AsRawHandle,
++    },
++    path::Path,
++    ptr::{addr_of_mut, null_mut},
++};
++use windows_sys::Win32::{
++    Foundation::{CloseHandle, LocalFree},
++    Security::{
++        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
++        EqualSid, GetAce, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE,
++        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
++    },
++    Storage::FileSystem::{
++        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
++        FILE_SHARE_READ,
++    },
++    System::{
++        SystemServices::ACCESS_ALLOWED_ACE_TYPE,
++        Threading::{GetCurrentProcess, OpenProcessToken},
++    },
++};
++
++fn check(file: &File, directory: bool) -> Result<()> {
++    let meta = file.metadata()?;
++    ensure!(
++        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
++            && (if directory {
++                meta.is_dir()
++            } else {
++                meta.is_file()
++            }),
++        "unexpected module file type or reparse point"
++    );
++    // SAFETY: TokenUser writes a TOKEN_USER followed by its SID into aligned storage.
++    // Only use the SID after success, while the buffer is live. All descriptor
++    // pointers are borrowed until LocalFree. Reject unfamiliar ACE types.
++    unsafe {
++        let mut token = null_mut();
++        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
++            return Err(io::Error::last_os_error().into());
++        }
++        let mut data = [0usize; 64];
++        let mut len = 0;
++        let ok = GetTokenInformation(
++            token,
++            TokenUser,
++            data.as_mut_ptr().cast(),
++            size_of_val(&data) as u32,
++            &mut len,
++        );
++        CloseHandle(token);
++        ensure!(ok != 0, "cannot identify the current user");
++        let sid = (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid;
++        let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
++        let status = GetSecurityInfo(
++            file.as_raw_handle(),
++            SE_FILE_OBJECT,
++            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
++            &mut owner,
++            null_mut(),
++            &mut acl,
++            null_mut(),
++            &mut descriptor,
++        );
++        if status != 0 {
++            return Err(io::Error::from_raw_os_error(status as i32).into());
++        }
++        let private = !owner.is_null()
++            && EqualSid(owner, sid) != 0
++            && !acl.is_null()
++            && (*acl).AceCount > 0
++            && (0..(*acl).AceCount).all(|i| {
++                let mut ptr = null_mut();
++                if GetAce(acl, i.into(), &mut ptr) == 0 {
++                    return false;
++                }
++                let ace = ptr.cast::<ACCESS_ALLOWED_ACE>();
++                (*ace).Header.AceType as u32 == ACCESS_ALLOWED_ACE_TYPE
++                    && EqualSid(addr_of_mut!((*ace).SidStart).cast(), sid) != 0
++            });
++        LocalFree(descriptor);
++        ensure!(
++            private,
++            "use a module directory and files with owner-only permissions"
++        );
++    }
++    Ok(())
++}
++
++pub(super) fn directory(dir: &Path, create: bool) -> Result<bool> {
++    for path in [dir.parent().unwrap(), dir] {
++        if create {
++            fs::create_dir_all(path)?;
++        } else if !path.try_exists()? {
++            return Ok(false);
++        }
++        let file = OpenOptions::new()
++            .read(true)
++            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
++            .open(path)?;
++        check(&file, true)?;
++    }
++    Ok(true)
++}
++
++pub(super) fn open(path: &Path, lock: bool) -> Result<File> {
++    let mut opts = OpenOptions::new();
++    opts.read(true)
++        .write(lock)
++        .create(lock)
++        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
++    if !lock {
++        opts.share_mode(FILE_SHARE_READ);
++    }
++    let file = opts.open(path)?;
++    check(&file, false)?;
++    Ok(file)
++}

@@ -1,0 +1,16 @@
+/target/
+/.rechrome/
+/.agent-yes/
+/NUL
+.env
+.env.*
+!.env.example
+*.log
+*.log.gz
+/quota-pace/local/config.json
+/quota-pace/local/usage-slots.json
+/quota-pace/local/latest.json
+/quota-pace/local/history.jsonl
+/quota-pace/local/health-*.json
+
+/dat/freellmapi/

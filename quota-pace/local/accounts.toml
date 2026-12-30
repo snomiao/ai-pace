@@ -1,0 +1,11 @@
+[[sources]]
+type = "codex_sessions"
+id = "local"
+codex_home = "~/.codex"
+scan_days = 14
+
+[[sources]]
+type = "claude_accounts_json"
+id = "local"
+command = ["claude-swap", "list", "--json"]
+timeout_secs = 25

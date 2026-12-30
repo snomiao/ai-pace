@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en" translate="yes">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Usage · ai-pace</title>
+  <link rel="stylesheet" href="/ai-pace/usage/usage.css">
+  <script type="module" src="/ai-pace/usage/usage.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap mast">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="currentColor"/>
+          <path d="M5 20h4l4-11 5 15 4-11 2 7h3" stroke="#0a1919" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+        </svg>
+        <strong translate="no">ai-pace</strong>
+        <span class="privacy">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="9" width="12" height="9" rx="2"/><path d="M6.5 9V6a3.5 3.5 0 1 1 7 0v3"/></svg>
+          Private
+        </span>
+      </div>
+      <div class="tools">
+        <span id="checked" role="status"></span>
+        <select id="zone" aria-label="Time zone"><option value="local">Local</option><option value="JST">JST</option><option value="UTC">UTC</option></select>
+        <button id="refresh" type="button" aria-label="Refresh readings" title="Refresh readings">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 8a7 7 0 1 0-1 6m1-11v5h-5"/></svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+    </div>
+    <nav class="wrap" aria-label="Usage views" id="nav">
+      <a href="?view=budgets" data-view="budgets">Budgets</a>
+      <a href="?view=limits" data-view="limits">Limits</a>
+      <a href="?view=credits" data-view="credits">Credits <span>&amp; cards</span></a>
+      <a href="?view=history" data-view="history">History</a>
+      <a href="?view=sources" data-view="sources">Sources</a>
+    </nav>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <div><h1 id="headline">Reading usage…</h1><p id="summary"></p></div>
+      <div class="filters">
+        <select id="product" aria-label="Filter by provider" hidden><option value="">All providers</option></select>
+        <div id="layout" role="group" aria-label="Layout" hidden>
+          <button type="button" data-layout="table">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M3 8h14M3 12h14M8 8v8"/></svg>
+            Table
+          </button>
+          <button type="button" data-layout="cards">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="6" height="6" rx="1"/><rect x="11.5" y="2.5" width="6" height="6" rx="1"/><rect x="2.5" y="11.5" width="6" height="6" rx="1"/><rect x="11.5" y="11.5" width="6" height="6" rx="1"/></svg>
+            Cards
+          </button>
+        </div>
+      </div>
+    </div>
+    <aside id="alerts" aria-label="Reading alerts"></aside>
+    <section id="clocks" aria-label="Reset times" hidden></section>
+    <form id="estimate" class="panel" hidden>
+      <div class="estimate-title">
+        <label for="expected-reset">Expected ChatGPT / Codex reset <span id="estimate-zone" class="muted sub"></span></label>
+        <span id="estimate-status" class="muted sub" role="status"></span>
+      </div>
+      <div class="estimate-controls">
+        <input id="expected-reset" type="datetime-local" required>
+        <button type="submit">Apply</button>
+        <button type="button" id="clear-estimate">Clear</button>
+      </div>
+    </form>
+    <div class="sr-only" role="status" id="sort-status"></div>
+    <div id="content"></div>
+    <noscript>Enable JavaScript to see the private readings.</noscript>
+    <footer>
+      <span id="mode">Read only</span>
+      <details id="help">
+        <summary>How to read pace</summary>
+        <p>The white mark shows what steady usage would have consumed by now. One point is 1% of the full allowance. A gap of up to one point below even counts as on pace. The target is five points ahead, up to 100%.</p>
+        <p>Forecasts extend the average through the last reading. The first 3% of a period is too early to project. Recent speed uses readings from the last two hours in this window, when available.</p>
+        <p>Striped capacity is out of reach before reset because of a shorter cap. Balances and short limits are separate from expiring budgets. A shared budget counts once.</p>
+        <p>Readings older than 30 minutes and failed reads are excluded from recommendations. Expired readings disappear from current usage.</p>
+        <p>The earliest of your estimate, a timed Tibo announcement and the provider reset sets the ChatGPT and Codex budget deadline. Estimates use the selected time zone and edits stay in this browser. Passing the deadline removes the estimate. Only a provider reading can reset measured usage.</p>
+      </details>
+    </footer>
+  </main>
+</body>
+</html>
